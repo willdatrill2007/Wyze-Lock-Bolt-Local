@@ -6,6 +6,11 @@ from homeassistant import config_entries
 from homeassistant.components.bluetooth import BluetoothServiceInfoBleak
 from homeassistant.const import CONF_NAME
 from homeassistant.core import callback
+from homeassistant.helpers.selector import (
+    TextSelector,
+    TextSelectorConfig,
+    TextSelectorType,
+)
 
 from .const import (
     CONF_BLE_ID,
@@ -116,8 +121,12 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                 default=self._discovered_mac or vol.UNDEFINED,
             ): str,
             vol.Required(CONF_BLE_ID, default=1001): vol.All(vol.Coerce(int), vol.Range(min=0, max=65535)),
-            vol.Required(CONF_STATE_KEY): str,
-            vol.Required(CONF_OPERATE_KEY): str,
+            vol.Required(CONF_STATE_KEY): TextSelector(
+                TextSelectorConfig(type=TextSelectorType.PASSWORD)
+            ),
+            vol.Required(CONF_OPERATE_KEY): TextSelector(
+                TextSelectorConfig(type=TextSelectorType.PASSWORD)
+            ),
         })
         return self.async_show_form(step_id="user", data_schema=schema, errors=errors)
 

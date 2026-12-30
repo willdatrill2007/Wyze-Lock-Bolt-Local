@@ -10,6 +10,7 @@ from typing import Any
 
 from bleak import BleakClient
 from bleak_retry_connector import establish_connection
+from homeassistant.config_entries import ConfigEntry
 from homeassistant.components.bluetooth import (
     async_ble_device_from_address,
     async_discovered_service_info,
@@ -64,6 +65,14 @@ VISIBILITY_TIMEOUT = 8.0
 # Seconds after the last successful poll during which transient poll
 # failures keep the entities marked available (no unavailability flaps).
 AVAILABILITY_GRACE = 60.0
+
+# ConfigEntry.async_create_background_task gained/lost its `hass` argument
+# across HA releases (hass-first until 2024.11, dropped in 2024.12+);
+# detect the installed signature once at import time.
+_BG_TASK_TAKES_HASS = (
+    "hass"
+    in inspect.signature(ConfigEntry.async_create_background_task).parameters
+)
 
 
 class WyzeBoltCoordinator(DataUpdateCoordinator[dict[str, Any]]):
@@ -187,6 +196,20 @@ class WyzeBoltCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self._maybe_start_keepalive()
         return self._client
 
+    def _create_background_task(self, coro, name: str) -> asyncio.Task:
+        """Start a long-lived loop as an entry-owned background task.
+
+        Using entry.async_create_background_task (instead of
+        hass.async_create_task) keeps these loops from holding up Home
+        Assistant startup and ties them to the config entry lifecycle.
+        """
+        if _BG_TASK_TAKES_HASS:
+            tasks = self.config_entry.async_create_background_task(
+                self.hass, coro, name
+            )
+            return next(iter(tasks)) if isinstance(tasks, set) else tasks
+        return self.config_entry.async_create_background_task(coro, name)
+
     def _maybe_start_keepalive(self) -> None:
         """Start the periodic keepalive read (persistent mode only)."""
         if self._closed:
@@ -196,8 +219,8 @@ class WyzeBoltCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             and self.keepalive > 0
             and (self._keepalive_task is None or self._keepalive_task.done())
         ):
-            self._keepalive_task = self.hass.async_create_task(
-                self._keepalive_loop()
+            self._keepalive_task = self._create_background_task(
+                self._keepalive_loop(), "wyze_bolt_local.keepalive"
             )
 
     async def _keepalive_loop(self) -> None:
@@ -245,15 +268,20 @@ class WyzeBoltCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         Progress connection contention).
         """
         self._closed = True
-        for task in (self._reconnect_task, self._keepalive_task):
-            if task is not None and not task.done():
+        tasks = [
+            task
+            for task in (self._reconnect_task, self._keepalive_task)
+            if task is not None
+        ]
+        for task in tasks:
+            if not task.done():
                 task.cancel()
-        for task in (self._reconnect_task, self._keepalive_task):
-            if task is not None:
-                try:
-                    await task
-                except Exception:
-                    pass
+        if tasks:
+            # gather(return_exceptions=True) also captures CancelledError,
+            # which is a BaseException and would escape an `except Exception`
+            # around `await task`, aborting the shutdown before the lock is
+            # disconnected (and failing entry unload/reload outright).
+            await asyncio.gather(*tasks, return_exceptions=True)
         client = self._client
         self._client = None
         if client is not None:
@@ -279,8 +307,8 @@ class WyzeBoltCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             return
         if self._reconnect_task is None or self._reconnect_task.done():
             _LOGGER.info("Wyze Lock Bolt connection lost; will reconnect")
-            self._reconnect_task = self.hass.async_create_task(
-                self._reconnect_loop()
+            self._reconnect_task = self._create_background_task(
+                self._reconnect_loop(), "wyze_bolt_local.reconnect"
             )
 
     def _schedule_reconnect(self, delay: float) -> None:
@@ -291,8 +319,9 @@ class WyzeBoltCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             return
         if self._reconnect_task is None or self._reconnect_task.done():
             _LOGGER.debug("Scheduling link recovery in %.1fs", delay)
-            self._reconnect_task = self.hass.async_create_task(
-                self._reconnect_loop(start_delay=delay)
+            self._reconnect_task = self._create_background_task(
+                self._reconnect_loop(start_delay=delay),
+                "wyze_bolt_local.reconnect",
             )
 
     async def _reconnect_loop(self, start_delay: float = 1.0) -> None:
@@ -702,12 +731,10 @@ class WyzeBoltCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                             await self._write_uart(pack_ack(seq3))
                             if cmd == 0x04:
                                 break
-                            _LOGGER.warning(
-                                "Lock returned unexpected response cmd=0x%02X to %s",
-                                cmd,
-                                command,
+                            raise HomeAssistantError(
+                                "Lock returned unexpected response "
+                                f"cmd=0x{cmd:02X} to {command}"
                             )
-                            break
                         _LOGGER.debug("Result received in %.2fs", time.monotonic() - t1)
 
                     # Wait for state notification. The lock already pushes a
